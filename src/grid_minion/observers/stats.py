@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from .base import Observer
 from .teams import TeamsObserver
 
@@ -226,6 +226,26 @@ class PostGameObserver(Observer):
             "stat_perks": [stat.get("offense"), stat.get("flex"), stat.get("defense")],
         }
 
+    def _resolve_winner(self) -> Tuple[Optional[str], Optional[str]]:
+        """(ganador, fuente) sin modificar el observer.
+
+        El ganador "fuerte" (summary, tencent_details o game_end) si lo hay;
+        si no, como último recurso, la heurística de oro, gateada por duración
+        mínima. Se decide aquí (no al vuelo en cada stats_update) porque un
+        summary sin ganador (scrim abortada) puede llegar antes o después del
+        livestats. No se guarda en `self.winner`: así un `get_game_stats()`
+        intermedio (uso en directo) no impide que el `game_end` que llegue
+        después fije el ganador real.
+        """
+        if self.winner is not None:
+            return self.winner, self._winner_source
+        if self._last_gold is not None:
+            blue_gold, red_gold = self._last_gold
+            if (blue_gold != red_gold
+                    and (self._last_game_time_ms or 0) >= self._gold_heuristic_min_ms):
+                return ("BLUE" if blue_gold > red_gold else "RED"), "gold_heuristic"
+        return None, None
+
     def get_game_stats(self, teams_observer: Optional[TeamsObserver] = None) -> Dict[str, Any]:
         """
         Devuelve el informe final de estadísticas de la partida.
@@ -237,26 +257,18 @@ class PostGameObserver(Observer):
         Returns:
             Dict[str, Any]: Diccionario con metadatos y estadísticas por jugador.
         """
-        # Último recurso: heurística de oro, gateada por duración mínima. Se
-        # decide aquí (no al vuelo en cada stats_update) porque un summary sin
-        # ganador (scrim abortada) puede llegar antes o después del livestats.
-        if self.winner is None and self._last_gold is not None:
-            blue_gold, red_gold = self._last_gold
-            if (blue_gold != red_gold
-                    and (self._last_game_time_ms or 0) >= self._gold_heuristic_min_ms):
-                self.winner = "BLUE" if blue_gold > red_gold else "RED"
-                self._winner_source = "gold_heuristic"
+        winner, winner_source = self._resolve_winner()
 
         result = {
             "meta": {
-                "winner": self.winner,
+                "winner": winner,
                 "version": self.game_version,
                 "source": (
                     "SUMMARY" if self._has_summary
                     else "TENCENT_DETAILS" if self._has_tencent
                     else "LIVESTATS"
                 ),
-                "winner_source": self._winner_source,
+                "winner_source": winner_source,
                 "end_of_game_result": self.end_of_game_result,
                 "game_time_last_update_ms": self._last_game_time_ms,
             },
