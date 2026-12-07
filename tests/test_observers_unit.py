@@ -268,6 +268,31 @@ class TestPostGameObserver(unittest.TestCase):
         self.assertEqual(meta["winner"], "BLUE")
         self.assertEqual(meta["winner_source"], "gold_heuristic")
 
+    def test_get_game_stats_twice_gives_the_same_winner(self):
+        obs = PostGameObserver()
+        obs.notify_event({"rfc461Schema": "stats_update", "participants": [],
+                          "gameTime": 700_000,
+                          "teams": [{"teamID": 100, "totalGold": 8000},
+                                    {"teamID": 200, "totalGold": 5000}]})
+        first = obs.get_game_stats()["meta"]
+        second = obs.get_game_stats()["meta"]
+        self.assertEqual((first["winner"], first["winner_source"]),
+                         (second["winner"], second["winner_source"]))
+        self.assertIsNone(obs.winner)   # the heuristic is not stored
+
+    def test_intermediate_report_does_not_block_game_end(self):
+        """Un get_game_stats() intermedio (uso en directo) con la heurística de
+        oro no impide que el game_end posterior fije el ganador real."""
+        obs = PostGameObserver()
+        obs.notify_event({"rfc461Schema": "stats_update", "participants": [],
+                          "gameTime": 700_000,
+                          "teams": [{"teamID": 100, "totalGold": 8000},
+                                    {"teamID": 200, "totalGold": 5000}]})
+        self.assertEqual(obs.get_game_stats()["meta"]["winner"], "BLUE")
+        obs.notify_event({"rfc461Schema": "game_end", "winningTeam": 200})
+        meta = obs.get_game_stats()["meta"]
+        self.assertEqual((meta["winner"], meta["winner_source"]), ("RED", "game_end"))
+
     def test_gold_heuristic_below_duration_threshold(self):
         """Por debajo del umbral (default 10 min) la señal de oro es demasiado
         débil (p.ej. una scrim abortada casi al empezar) y no decide ganador."""
