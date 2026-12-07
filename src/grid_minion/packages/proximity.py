@@ -6,7 +6,10 @@ from ..capture import GameCapture
 from ..rift import RiftMap
 from ._common import player_info, require_sections, slim_event
 
-SCHEMA = "grid-minion/package/proximity/v1"
+SCHEMA = "grid-minion/package/proximity/v2"
+
+# Objetivos que cuentan como resultado de una jugada en común.
+_OBJECTIVES = ("dragon", "baron", "riftherald", "voidgrub", "scuttlecrab", "atakhan")
 
 DEFAULT_PHASES: Tuple[Tuple[float, Optional[float]], ...] = ((0, 420), (420, 900), (900, None))
 FOCUS_ROLES = ("JUNGLE", "SUPPORT")
@@ -48,7 +51,7 @@ def proximity(
             duo: {jungler_pid, support_pid,
                   phases: [{phase, seconds, both_alive_s, share}],
                   together: [{t_enter, t_exit, duration, areas, kind,
-                              kills, wards}],
+                              kills, deaths, objectives, wards, result}],
                   areas: {area: segundos juntos}}
         }]}
         ```
@@ -56,6 +59,13 @@ def proximity(
         (`None` si no hubo tiempo con los dos vivos). Así las muertes no
         rebajan la cercanía. `kind` de un tramo juntos: `lvl1`, `objective`,
         `invade`, `gank`, `vision` u `other`.
+
+        De cada tramo juntos: `kills` (kills en las que participan los dos),
+        `deaths` (muertes del jungla o del support), `objectives` (monstruos
+        épicos o scuttles que se llevan ellos), `wards` (de los dos) y
+        `result`: `trade` (kill y muerte), `kill`, `death`, `objective`,
+        `vision` (solo wards) o `none`. Los eventos cuentan hasta 2 s después
+        de separarse.
     """
     require_sections(capture, "positions")
     rift = RiftMap.default()
@@ -227,13 +237,14 @@ def _duo(capture, rift, jungler, support, side, cells, times, weights, phase_lis
                     areas.append(area)
             area_seconds_key = rift.cells[a[i]]["area"]
             area_seconds[area_seconds_key] = area_seconds.get(area_seconds_key, 0.0) + weights[i]
-        kills, wards = _shared_plays(capture, jungler, support, t_enter, t_exit)
+        kills, deaths, objectives, wards = _shared_plays(capture, jungler, support, t_enter, t_exit)
         together.append({
             "t_enter": t_enter, "t_exit": t_exit, "duration": round(t_exit - t_enter, 3),
             "areas": areas,
             "kind": _together_kind(capture, rift, run, a, b, times, side, enemy_laners,
                                    jungler, support, t_enter, t_exit, kills, wards),
-            "kills": kills, "wards": wards,
+            "kills": kills, "deaths": deaths, "objectives": objectives, "wards": wards,
+            "result": _result(kills, deaths, objectives, wards),
         })
     return {
         "jungler_pid": jungler, "support_pid": support,
@@ -244,15 +255,34 @@ def _duo(capture, rift, jungler, support, side, cells, times, weights, phase_lis
 
 def _shared_plays(capture, jungler, support, t0, t1):
     if capture.events is None:
-        return [], []
-    kills = []
+        return [], [], [], []
+    kills, deaths = [], []
     for event in capture.get_events("kill", t0_s=t0, t1_s=t1 + 2):
         involved = {event["pid"], *(event["detail"].get("assistants") or [])}
         if jungler in involved and support in involved:
             kills.append(slim_event(event))
+        if event["detail"].get("victim") in (jungler, support):
+            deaths.append(slim_event(event))
+    objectives = [slim_event(e) for e in capture.get_events("monster_kill", t0_s=t0, t1_s=t1 + 2)
+                  if e["pid"] in (jungler, support)
+                  and e["detail"].get("monster") in _OBJECTIVES]
     wards = [slim_event(e) for e in capture.get_events("ward_placed", t0_s=t0, t1_s=t1)
              if e["pid"] in (jungler, support)]
-    return kills, wards
+    return kills, deaths, objectives, wards
+
+
+def _result(kills, deaths, objectives, wards) -> str:
+    if kills and deaths:
+        return "trade"
+    if kills:
+        return "kill"
+    if deaths:
+        return "death"
+    if objectives:
+        return "objective"
+    if wards:
+        return "vision"
+    return "none"
 
 
 def _together_kind(capture, rift, run, a, b, times, side, enemy_laners, jungler, support,
@@ -265,8 +295,7 @@ def _together_kind(capture, rift, run, a, b, times, side, enemy_laners, jungler,
     if capture.events is not None:
         objectives = [e for e in capture.get_events("monster_kill", t0_s=t0, t1_s=t1 + 2)
                       if e["pid"] in (jungler, support)
-                      and e["detail"].get("monster") in ("dragon", "baron", "riftherald",
-                                                         "voidgrub", "scuttlecrab", "atakhan")]
+                      and e["detail"].get("monster") in _OBJECTIVES]
         if objectives:
             return "objective"
     if any(c["kind"] == "pit" for c in kinds):

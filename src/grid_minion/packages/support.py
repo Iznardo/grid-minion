@@ -8,9 +8,12 @@ from ..rift import RiftMap
 from ._common import annotated_path, player_info, require_sections, slim_event
 from .recalls import recall_openings
 
-SCHEMA = "grid-minion/package/support_openings/v1"
+SCHEMA = "grid-minion/package/support_openings/v2"
 
 _GAP_S = 3
+# Objetivos que se miran tras un roam (¿el roam preparaba un objetivo?).
+_OBJECTIVES = ("dragon", "baron", "riftherald", "voidgrub", "atakhan")
+_ROAM_PATH_STEP_S = 2
 
 
 def support_openings(
@@ -20,19 +23,25 @@ def support_openings(
     min_roam_s: float = 8,
     settle_s: float = 15,
     recall_until_s: float = 600,
+    roams_until_s: Optional[float] = None,
+    objective_window_s: float = 60,
 ) -> Dict[str, Any]:
     """
     Qué hace cada support al principio de la partida.
 
     Args:
         capture: Captura con posiciones y eventos.
-        until_s: Fin de la ventana para los roams (por defecto 4:00).
+        until_s: Fin de la ventana del opening: trayectoria (`path`) y wards
+            (por defecto 4:00).
         marks_s: Instantes de nivel 1 en los que se da su posición.
         min_roam_s: Segundos seguidos fuera de su línea para contar un roam.
         settle_s: Segundos seguidos en su línea para darla por "llegada". Así
             pasar por la línea al salir de base o ayudar al jungla en el nivel
             1 (leash) no cuentan como llegada ni como roam.
         recall_until_s: Hasta cuándo se busca su primer recall.
+        roams_until_s: Hasta cuándo se buscan roams (`None` = toda la partida).
+        objective_window_s: Un objetivo épico que cae hasta estos segundos
+            después del final de un roam queda como `next_objective` del roam.
 
     Returns:
         ```
@@ -43,18 +52,24 @@ def support_openings(
             lane_arrival: {t, area} | None,  # cuando se asienta en su línea
             roams: [{type, t_enter, t_exit, duration, target_area, target_kind,
                      target_lane, areas, with_jungler_s, kills, assists,
-                     deaths, wards, result}],
+                     deaths, wards, result, from_base,
+                     next_objective: {t, monster, side} | None,
+                     path: [[t, x, y], ...]}],      # una muestra cada 2 s
             path: [{t, x, y, alive, zone, cell, area}],   # hasta `until_s`
             wards: [evento],                 # wards hasta `until_s`
             first_recall: {...} | None,      # mismo formato que recall_openings
         }]}
         ```
         Un **roam** es un tramo de al menos `min_roam_s` segundos, tras
-        llegar a línea, fuera del área de su línea y fuera de su base (volver a
-        base andando no es un roam). `type`: `river` si el destino es el río
-        (o el foso) del lado de su línea, normalmente para visión u objetivo;
-        `roam` si va a otra línea, a la jungla o al otro río. `result`:
-        `kill`, `assist`, `death`, `ward` o `none`.
+        llegar a línea, fuera del área de su línea y fuera de su base, en toda
+        la partida (o hasta `roams_until_s`). Volver a base andando no es un
+        roam; salir de base hacia el río o la jungla tras un recall sí
+        (`from_base`). `type`: `river` si el destino es el río (o el foso) del
+        lado de su línea, normalmente para visión u objetivo; `roam` si va a
+        otra línea, a la jungla o al otro río. `result`: `kill`, `assist`,
+        `death`, `ward` o `none`. `next_objective`: el primer dragón, barón,
+        heraldo, larvas o atakhan que cae (lo coja quien lo coja) entre el
+        inicio del roam y `objective_window_s` segundos después de su final.
     """
     require_sections(capture, "positions", "events")
     rift = RiftMap.default()
@@ -80,8 +95,11 @@ def support_openings(
 
         roams = []
         if arrival is not None:
-            roams = _roams(capture, rift, pid, side, jungler, own_lane,
-                           [s for s in path if s["t"] >= arrival["t"]], min_roam_s)
+            end = roams_until_s if roams_until_s is not None else (
+                capture.game.get("duration_s") or capture.positions.duration_s)
+            game_path = annotated_path(capture, pid, arrival["t"], end)
+            roams = _roams(capture, rift, pid, side, jungler, own_lane, game_path,
+                           min_roam_s, objective_window_s)
 
         first_recall = next((r for r in recalls if r["pid"] == pid), None)
         supports.append({
@@ -99,7 +117,8 @@ def support_openings(
         "schema": SCHEMA,
         "game": dict(capture.game),
         "params": {"until_s": until_s, "min_roam_s": min_roam_s, "settle_s": settle_s,
-                   "recall_until_s": recall_until_s, "rift_version": rift.version},
+                   "recall_until_s": recall_until_s, "roams_until_s": roams_until_s,
+                   "objective_window_s": objective_window_s, "rift_version": rift.version},
         "supports": supports,
     }
 
@@ -139,28 +158,49 @@ def _own_lane(capture, rift, adc: Optional[int]) -> Optional[str]:
     return lanes.most_common(1)[0][0] if lanes else None
 
 
-def _roams(capture, rift, pid, side, jungler, own_lane, path, min_roam_s) -> List[Dict[str, Any]]:
+def _roams(capture, rift, pid, side, jungler, own_lane, path, min_roam_s,
+           objective_window_s) -> List[Dict[str, Any]]:
+    def in_base(sample):
+        cell = rift.cell(sample["cell"])
+        return cell["kind"] == "base" and cell["owner"] == side
+
     def away(sample):
         cell = rift.cell(sample["cell"])
-        return not (cell["kind"] == "lane" and cell["lane"] == own_lane)
+        return not (cell["kind"] == "lane" and cell["lane"] == own_lane) and not in_base(sample)
 
-    runs: List[List[Dict[str, Any]]] = []
+    # Tramos fuera de su línea y de su base; de cada uno, qué hay justo antes
+    # y justo después (para saber si sale de base o vuelve a ella).
+    runs: List[Dict[str, Any]] = []
+    prev = None
     for sample in path:
-        if sample.get("alive") is False or not away(sample):
+        if sample.get("alive") is False:
+            prev = None
             continue
-        if runs and sample["t"] - runs[-1][-1]["t"] <= _GAP_S + 1:
-            runs[-1].append(sample)
-        else:
-            runs.append([sample])
+        if away(sample):
+            if runs and runs[-1]["open"] and sample["t"] - runs[-1]["samples"][-1]["t"] <= _GAP_S + 1:
+                runs[-1]["samples"].append(sample)
+            else:
+                if runs:
+                    runs[-1]["open"] = False
+                runs.append({"samples": [sample], "before": prev, "after": None, "open": True})
+        elif runs and runs[-1]["open"]:
+            runs[-1]["after"] = sample
+            runs[-1]["open"] = False
+        prev = sample
+
+    epic = [e for e in capture.get_events("monster_kill")
+            if e["detail"].get("monster") in _OBJECTIVES]
 
     roams = []
-    for run in runs:
+    for r in runs:
+        run = r["samples"]
         t_enter, t_exit = run[0]["t"], run[-1]["t"]
         if t_exit - t_enter < min_roam_s:
             continue
+        if r["after"] is not None and in_base(r["after"]):
+            continue   # vuelta a base andando, no roam
+        from_base = r["before"] is not None and in_base(r["before"])
         cells = [rift.cell(s["cell"]) for s in run]
-        if any(c["kind"] == "base" and c["owner"] == side for c in cells):
-            continue   # vuelta a base, no roam
         areas = list(dict.fromkeys(c["area"] for c in cells))
         # Destino: el área donde más tiempo pasa.
         counts = Counter(c["area"] for c in cells)
@@ -187,6 +227,12 @@ def _roams(capture, rift, pid, side, jungler, own_lane, path, min_roam_s) -> Lis
                                                             t0_s=t_enter, t1_s=t_exit)]
         result = ("kill" if kills else "assist" if assists else "death" if deaths
                   else "ward" if wards else "none")
+        objective = next((e for e in epic if t_enter <= e["t"] <= t_exit + objective_window_s), None)
+        roam_path, last_t = [], None
+        for s in run:
+            if last_t is None or s["t"] - last_t >= _ROAM_PATH_STEP_S or s is run[-1]:
+                roam_path.append([round(s["t"], 1), s["x"], s["y"]])
+                last_t = s["t"]
         roams.append({
             "type": "river" if target in _LANE_RIVER.get(own_lane, ()) else "roam",
             "t_enter": t_enter, "t_exit": t_exit, "duration": round(t_exit - t_enter, 3),
@@ -195,5 +241,10 @@ def _roams(capture, rift, pid, side, jungler, own_lane, path, min_roam_s) -> Lis
             "areas": areas, "with_jungler_s": with_jungler,
             "kills": kills, "assists": assists, "deaths": deaths, "wards": wards,
             "result": result,
+            "from_base": from_base,
+            "next_objective": None if objective is None else {
+                "t": objective["t"], "monster": objective["detail"].get("monster"),
+                "side": objective.get("side")},
+            "path": roam_path,
         })
     return roams

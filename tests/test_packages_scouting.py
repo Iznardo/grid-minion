@@ -76,6 +76,22 @@ class TestProximitySynthetic(unittest.TestCase):
         self.assertIn("lane_bot_laning", together["areas"])
         self.assertIn("lane_bot_laning", duo["areas"])
 
+    def test_resultado_de_la_jugada_en_comun(self):
+        # Jungla y support juntos en bot desde el 15:00; kill a los 950 s y
+        # muerte del support a los 960 s: trade.
+        capture = make_capture(
+            {2: _still(MID_LANE, 900) + _still(BOT_LANE, 100), 5: _still(BOT_LANE, 1000),
+             4: _still(BOT_LANE, 1000)},
+            events=[{"t": 950.0, "kind": "kill", "pid": 2, "x": 12100, "y": 1100,
+                     "detail": {"victim": 9, "assistants": [5]}},
+                    {"t": 960.0, "kind": "kill", "pid": 9, "x": 12100, "y": 1100,
+                     "detail": {"victim": 5, "assistants": []}}])
+        team = next(t for t in proximity(capture)["teams"] if t["side"] == "BLUE")
+        play = team["duo"]["together"][0]
+        self.assertEqual((len(play["kills"]), len(play["deaths"])), (1, 1))
+        self.assertEqual(play["result"], "trade")
+        self.assertEqual(play["objectives"], [])
+
     def test_muertes_no_rebajan_la_cuota(self):
         capture = make_capture({2: _still(MID_LANE, 100), 3: _still(MID_LANE, 100)})
         data = capture.to_dict()
@@ -124,6 +140,31 @@ class TestSupportOpeningsSynthetic(unittest.TestCase):
         roam = support_openings(capture)["supports"][0]["roams"][0]
         self.assertEqual((roam["type"], roam["target_area"]), ("river", "dragon_pit"))
 
+    def test_salir_de_base_al_rio_tras_recall_es_roam_y_marca_objetivo(self):
+        # En línea, recall a base, de base directo al foso del dragón y vuelta
+        # a línea; el dragón cae 20 s después de irse del foso.
+        support = (_still(BOT_LANE, 60) + _still(BLUE_BASE, 20) + _still((9870, 4430), 20)
+                   + _still(BOT_LANE, 60))
+        capture = make_capture(
+            {4: _still(BOT_LANE, 160), 5: support},
+            events=[{"t": 120.0, "kind": "monster_kill", "pid": 2, "side": "BLUE",
+                     "x": 9870, "y": 4430, "detail": {"monster": "dragon"}}])
+        roams = support_openings(capture)["supports"][0]["roams"]
+        self.assertEqual(len(roams), 1)
+        roam = roams[0]
+        self.assertTrue(roam["from_base"])
+        self.assertEqual((roam["t_enter"], roam["target_area"]), (80.0, "dragon_pit"))
+        self.assertEqual(roam["next_objective"], {"t": 120.0, "monster": "dragon", "side": "BLUE"})
+        self.assertEqual(roam["path"][0], [80.0, 9870, 4430])
+
+    def test_roams_en_toda_la_partida(self):
+        support = _still(BOT_LANE, 600) + _still(MID_LANE, 30) + _still(BOT_LANE, 30)
+        capture = make_capture({4: _still(BOT_LANE, 660), 5: support})
+        roam = support_openings(capture)["supports"][0]["roams"][0]
+        self.assertEqual((roam["t_enter"], roam["target_lane"]), (600.0, "mid"))
+        self.assertIsNone(roam["next_objective"])
+        self.assertFalse(roam["from_base"])
+
     def test_volver_a_base_andando_no_es_roam(self):
         support = _still(BOT_LANE, 60) + _still(BLUE_BASE, 30) + _still(BOT_LANE, 60)
         capture = make_capture({4: _still(BOT_LANE, 150), 5: support})
@@ -139,7 +180,7 @@ class TestScoutingPackagesOnRealGame(unittest.TestCase):
 
     def test_proximity(self):
         package = json.loads(json.dumps(proximity(self.capture)))
-        self.assertEqual(package["schema"], "grid-minion/package/proximity/v1")
+        self.assertEqual(package["schema"], "grid-minion/package/proximity/v2")
         for team in package["teams"]:
             roles = [p["role"] for p in team["players"]]
             self.assertEqual(roles, ["JUNGLE", "SUPPORT"])
@@ -147,10 +188,14 @@ class TestScoutingPackagesOnRealGame(unittest.TestCase):
             # Fase de líneas: el support juega pegado a su ADC.
             self.assertGreater(support["phases"][0]["near"]["ADC"]["share"], 0.6)
             self.assertEqual(team["duo"]["together"][0]["kind"], "lvl1")
+            for play in team["duo"]["together"]:
+                self.assertIn(play["result"], ("trade", "kill", "death", "objective", "vision", "none"))
+                if play["kills"] and play["deaths"]:
+                    self.assertEqual(play["result"], "trade")
 
     def test_support_openings(self):
         package = json.loads(json.dumps(support_openings(self.capture)))
-        self.assertEqual(package["schema"], "grid-minion/package/support_openings/v1")
+        self.assertEqual(package["schema"], "grid-minion/package/support_openings/v2")
         self.assertEqual([s["champion"] for s in package["supports"]], ["Karma", "Renata"])
         for sup in package["supports"]:
             self.assertEqual(sup["own_lane"], "bot")
