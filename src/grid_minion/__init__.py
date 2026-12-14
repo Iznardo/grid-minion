@@ -1,5 +1,5 @@
 from .graphql_client import GridGraphQLClient
-from .rest_client import GridRestClient
+from .rest_client import GridDownloadBudget, GridRestClient
 from .utils import (
     split_grid_series,
     split_grid_series_detailed,
@@ -29,6 +29,7 @@ from .exceptions import (
 __all__ = [
     "GridGraphQLClient",
     "GridRestClient",
+    "GridDownloadBudget",
     "split_grid_series",
     "split_grid_series_detailed",
     "group_riot_livestats_fragments",

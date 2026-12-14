@@ -223,6 +223,10 @@ grid_events = client.get_grid_events(series_id="2922522")
 endstate = client.get_grid_endstate(series_id="2922522")
 ```
 
+Para procesar partidas largas con memoria acotada, usa `iter_riot_livestats()` y conecta todos los observers que necesiten la misma línea temporal antes de consumir el iterador. `get_riot_livestats()` sigue devolviendo la lista completa por compatibilidad.
+
+Desde la versión 0.5.1, el cliente REST comprueba la cuota también en las redirecciones de descarga. Cuando GRID comunica que se ha agotado, el cliente espera al reinicio indicado antes de iniciar la siguiente petición. Si varios clientes REST del mismo proceso comparten una clave, pásales la misma instancia de `GridDownloadBudget` mediante el argumento `budget=`. Cada cliente usa un presupuesto independiente por defecto. La coordinación entre procesos y las consultas GraphQL quedan fuera de ese presupuesto.
+
 Ambos clientes gestionan automáticamente:
 - HTTP 429 con `Retry-After`.
 - Rate limits en el body GraphQL (`ENHANCE_YOUR_CALM`).

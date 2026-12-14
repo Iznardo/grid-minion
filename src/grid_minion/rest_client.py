@@ -1,5 +1,6 @@
 import gzip
 import os
+import threading
 import requests
 import time
 import json
@@ -21,6 +22,39 @@ from .io import parse_jsonl_lines
 
 logger = logging.getLogger(__name__)
 
+
+class GridDownloadBudget:
+    """One local download quota per API key, shareable across REST clients.
+
+    Serialize admission through the response headers. A streamed body can
+    still be consumed while another client starts its next request.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._resume_at = None
+
+    def request(self, session, method, url, default_wait, **kwargs):
+        with self._lock:
+            if self._resume_at is not None:
+                delay = max(0.0, self._resume_at - time.monotonic())
+                logger.info("GRID download budget exhausted, waiting %.2fs", delay)
+                time.sleep(delay)
+                self._resume_at = None
+            response = session.request(method, url, **kwargs)
+            # GRID often sends quota headers on the redirect, while the
+            # storage service returning the final 200 sends none.
+            for hop in (*getattr(response, "history", ()), response):
+                headers = getattr(hop, "headers", {})
+                if headers.get("x-ratelimit-remaining") == "0":
+                    seconds = parse_retry_after(headers.get("x-ratelimit-reset"), default_wait)
+                    self._resume_at = max(self._resume_at or 0, time.monotonic() + seconds)
+            if response.status_code == 429:
+                seconds = parse_retry_after(response.headers.get("Retry-After"), default_wait)
+                self._resume_at = max(self._resume_at or 0, time.monotonic() + seconds)
+            return response
+
+
 class GridRestClient:
     """
     Cliente para interactuar con las APIs REST de GRID para la descarga de archivos.
@@ -30,7 +64,8 @@ class GridRestClient:
     """
     BASE_URL = "https://api.grid.gg"
 
-    def __init__(self, api_key: str, max_retries: int = 5, timeout: tuple = (10, 60)):
+    def __init__(self, api_key: str, max_retries: int = 5, timeout: tuple = (10, 60),
+                 *, budget: Optional[GridDownloadBudget] = None):
         """
         Inicializa el cliente REST.
 
@@ -38,7 +73,9 @@ class GridRestClient:
             api_key (str): Tu clave de API de GRID.
             max_retries (int): Número máximo de reintentos para Rate Limits o errores 5xx (default: 5).
             timeout (tuple): Timeout (connect, read) en segundos (default: (10, 60)).
+            budget: Cuota opcional compartida entre clientes REST de la misma clave.
         """
+        self.budget = budget if budget is not None else GridDownloadBudget()
         self.max_retries = max_retries
         self.timeout = timeout
         self.session = requests.Session()
@@ -59,10 +96,14 @@ class GridRestClient:
                 # Backoff exponencial (5s, 7.5s, 11.25s, 16.9s, 25.3s)
                 default_wait = 5 * (1.5 ** (attempt - 1))
 
-                response = self.session.request(method, url, params=params, stream=stream, timeout=self.timeout)
+                response = self.budget.request(
+                    self.session, method, url, default_wait,
+                    params=params, stream=stream, timeout=self.timeout,
+                )
 
                 # --- 1. GESTIÓN RATE LIMIT (429) ---
                 if response.status_code == 429:
+                    response.close()
                     wait_time = parse_retry_after(
                         response.headers.get("Retry-After"), default_wait)
                     
@@ -70,7 +111,7 @@ class GridRestClient:
                         raise GridRateLimitError(f"Rate Limit HTTP 429 persistente tras {self.max_retries} intentos.", status_code=429)
 
                     logger.warning(f"HTTP 429. Esperando {wait_time:.2f}s... ({attempt}/{self.max_retries})")
-                    time.sleep(wait_time)
+                    # The shared budget enforces the delay before every retry.
                     continue
 
                 # --- 2. GESTIÓN DE ARCHIVO NO ENCONTRADO (404) ---
@@ -229,20 +270,12 @@ class GridRestClient:
         Returns:
             Union[List[Dict], str, None]: Lista de eventos, string crudo o None.
         """
+        if parse_json:
+            stream = self.iter_riot_livestats(series_id, game_number)
+            return None if stream is None else list(stream)
         endpoint = f"/file-download/events/riot/series/{series_id}/games/{game_number}"
         response = self._request("GET", endpoint)
-
-        if not response:
-            return None
-
-        content = response.text
-        if parse_json:
-            try:
-                events = [json.loads(line) for line in content.strip().split("\n") if line.strip()]
-                return events
-            except json.JSONDecodeError as e:
-                raise GridDataError(f"Error parseando JSONL de Riot LiveStats: {e}")
-        return content
+        return response.text if response else None
 
     def iter_riot_livestats(
         self,
@@ -354,9 +387,7 @@ class GridRestClient:
                 for filename in filelist:
                     if filename.endswith(".jsonl"):
                         with zip_file.open(filename) as infile:
-                            lines = infile.read().decode('utf-8').strip().split('\n')
-                            events = [json.loads(line) for line in lines if line.strip()]
-                            combined_events.extend(events)
+                            combined_events.extend(parse_jsonl_lines(infile, source=filename))
             return combined_events
         except Exception as e:
             raise GridDataError(f"Error procesando ZIP de GRID para {series_id}: {e}")
